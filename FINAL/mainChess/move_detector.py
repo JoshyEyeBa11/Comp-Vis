@@ -18,9 +18,11 @@ Or override with a video file / other camera:
 
 Keys in the window:
     S = pieces are set up, start watching      R = re-sync (accept what I see now as the truth)
+    A = align the green outline: click a1, h1, h8, a8 on the live picture (saved for next time)
     U = undo the last detected move            D = show / hide the debug numbers
     Q or ESC = quit
 
+If the green outline does not sit on your board (new camera or new position), press A.
 If a move is not detected, press D. Green squares are the ones the program thinks changed.
 Change --color or --edge (smaller = more sensitive) until only the squares that really
 changed turn green. --window is how different a square must look for the program to
@@ -34,16 +36,19 @@ import argparse
 import json
 import logging
 import time
+from pathlib import Path
 
 import chess
 import cv2
 import numpy as np
 
-from board_setup import flatten_board, SQUARE, FILES
+from board_setup import click_corners, flatten_board, save_corners, SQUARE, FILES
 
 logger = logging.getLogger(__name__)
 
 CAMERA_SOURCE = "http://192.168.1.9:8080/video"
+CAPTURE_SIZE = (1920, 1080)          # resolution to ask from a live camera
+SCRIPT_DIR = Path(__file__).resolve().parent
 
 CORNER_NAMES = ["a1", "h1", "h8", "a8"]
 MARGIN = int(SQUARE * 0.2)          # only the middle 60% of each square is compared
@@ -301,6 +306,10 @@ def load_corners(path: str, frame_shape: tuple[int, ...]) -> np.ndarray:
     if size:
         sw, sh = size
         corners *= np.array([w / sw, h / sh], dtype=np.float32)
+        if abs((sw / sh) - (w / h)) > 0.2:
+            logger.warning("corners.json was made from a %dx%d picture but the camera gives %dx%d.", sw, sh, w, h)
+            logger.warning("That is a different view, so the green outline will NOT sit on the board.")
+            logger.warning("Press A in the window and click the 4 board corners to fix it.")
     else:
         # Check if coordinates exceed the live frame dimensions
         max_x = corners[:, 0].max()
@@ -371,7 +380,7 @@ def draw_view(frame: np.ndarray, flat: np.ndarray, tracker: MoveTracker,
 
     banner_bar = np.full((55, combined_panels.shape[1], 3), 30, dtype=np.uint8)
     cv2.putText(banner_bar, banner[:80], (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-    cv2.putText(banner_bar, "S start  |  R re-sync  |  U undo  |  D debug  |  Q quit", (12, 46),
+    cv2.putText(banner_bar, "S start  |  A align corners  |  R re-sync  |  U undo  |  D debug  |  Q quit", (12, 46),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
     return np.vstack([banner_bar, combined_panels])
 
@@ -395,7 +404,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Watch the board and detect the chess moves.")
     parser.add_argument("--source", default=CAMERA_SOURCE,
                         help=f"phone address, webcam number, or video file (default: {CAMERA_SOURCE})")
-    parser.add_argument("--corners", default="setup_output/corners.json", help="the corners.json made by board_setup.py")
+    parser.add_argument("--corners", default=str(SCRIPT_DIR / "setup_output" / "corners.json"),
+                        help="the corners.json made by board_setup.py (default: next to this script)")
     parser.add_argument("--still", type=float, default=1.0, help="seconds the board must look unchanged (default 1.0)")
     parser.add_argument("--motion", type=float, default=2.0, help="movement limit (bigger = ignores more movement)")
     parser.add_argument("--window", type=float, default=4.0,
@@ -411,11 +421,20 @@ def setup_run(args: argparse.Namespace) -> tuple[cv2.VideoCapture, bool, np.ndar
     """Open the camera, load the corners, and build the tracker."""
     logger.info("Connecting to camera: %s", args.source)
     cap, is_file = open_source(args.source)
+    if not is_file:
+        # Ask live cameras for full HD. IP Webcam users must also pick 1920x1080 in the app.
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAPTURE_SIZE[0])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAPTURE_SIZE[1])
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     ok, frame = cap.read()
     if not ok:
         raise SystemExit("The camera did not send a picture.")
     h, w = frame.shape[:2]
-    logger.info("Camera stream resolution: %d x %d", w, h)
+    if is_file or (w, h) == CAPTURE_SIZE:
+        logger.info("Camera stream resolution: %d x %d", w, h)
+    else:
+        logger.warning("Asked the camera for %dx%d but it gives %dx%d; using that.",
+                       CAPTURE_SIZE[0], CAPTURE_SIZE[1], w, h)
     corners = load_corners(args.corners, frame.shape)
     tracker = MoveTracker(args.still, args.motion, args.color, args.edge,
                           window_limit=args.window)
@@ -439,8 +458,27 @@ def apply_key(key: int, tracker: MoveTracker, flat: np.ndarray,
     return show_debug
 
 
+def align_corners(frame: np.ndarray, corners: np.ndarray, tracker: MoveTracker,
+                  corners_path: str) -> bool:
+    """Let the user click the 4 board corners on a picture from the camera.
+    The outline and the warped board use the new corners right away, and they are
+    saved to corners.json so the next run does not need this again. Returns True on success."""
+    logger.info("Align: click a1, then h1, then h8, then a8 "
+                "(bottom-left, bottom-right, top-right, top-left). ENTER = accept, R = start over.")
+    try:
+        new_corners = click_corners(frame)
+    except SystemExit:
+        logger.info("Align cancelled.")
+        return False
+    corners[:] = new_corners
+    save_corners(new_corners, frame.shape, Path(corners_path).parent)
+    tracker.resync(flatten_board(frame, corners))
+    logger.info("New corners saved to %s. Check that the green outline sits on the board.", corners_path)
+    return True
+
+
 def event_loop(cap: cv2.VideoCapture, is_file: bool, tracker: MoveTracker,
-               corners: np.ndarray, start_board: chess.Board | None,
+               corners: np.ndarray, corners_path: str, start_board: chess.Board | None,
                show_debug: bool, window_name: str) -> None:
     """Read frames, look for moves, and show the window until the user quits."""
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -473,6 +511,9 @@ def event_loop(cap: cv2.VideoCapture, is_file: bool, tracker: MoveTracker,
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), 27):
             break
+        if key in (ord("a"), ord("A")):
+            align_corners(frame, corners, tracker, corners_path)
+            continue
         show_debug = apply_key(key, tracker, flat, start_board, show_debug)
         frame_number += 1
 
@@ -484,7 +525,7 @@ def main() -> None:
 
     window_name = "Chess Buddy: move detector"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-    event_loop(cap, is_file, tracker, corners, start_board, args.debug, window_name)
+    event_loop(cap, is_file, tracker, corners, args.corners, start_board, args.debug, window_name)
 
     cap.release()
     cv2.destroyAllWindows()
